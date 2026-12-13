@@ -4817,7 +4817,7 @@ fn add_script_default_headers(
     target: &str,
     provided: &HashMap<String, String>,
 ) {
-    let mut add = |headers: &mut HashMap<String, String>, name: &str, value: String| {
+    let add = |headers: &mut HashMap<String, String>, name: &str, value: String| {
         let exists = headers
             .keys()
             .chain(provided.keys())

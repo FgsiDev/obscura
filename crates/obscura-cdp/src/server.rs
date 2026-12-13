@@ -4290,11 +4290,11 @@ mod tests {
         ctx.pending_events.clear();
 
         ctx.get_page_mut(&page_id).unwrap().lifecycle = obscura_browser::LifecycleState::Loaded;
-        super::sync_live_page_background_events(&mut ctx);
+        super::sync_live_page_background_events(&mut ctx, true);
         assert_eq!(ctx.pending_events.iter().filter(|event| event.method == "Page.loadEventFired").count(), 1);
         assert_eq!(ctx.pending_events.iter().filter(|event| event.method == "Page.frameStoppedLoading").count(), 1);
         ctx.pending_events.clear();
-        super::sync_live_page_background_events(&mut ctx);
+        super::sync_live_page_background_events(&mut ctx, true);
         assert!(ctx.pending_events.is_empty(), "load events must not repeat");
     }
 
@@ -4642,7 +4642,7 @@ mod tests {
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let context = crate::dispatch::CdpContext::new_with_options(None, stealth).default_context;
             let processor = tokio::task::spawn_local(super::cdp_processor(
-                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()),
+                server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
             ));
             server_tx.send(super::ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             reply_rx.recv().await.unwrap();
