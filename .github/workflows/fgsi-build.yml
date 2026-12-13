@@ -1,0 +1,32 @@
+name: Fgsi build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install stealth build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev llvm-dev
+
+      - name: Build render + stealth
+        run: cargo build --profile release-dist -p obscura-cli --bins --features render,stealth
+
+      - name: Package
+        run: tar czf obscura-x86_64-linux-fgsi.tar.gz -C target/release-dist obscura obscura-worker
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obscura-x86_64-linux-fgsi
+          path: obscura-x86_64-linux-fgsi.tar.gz

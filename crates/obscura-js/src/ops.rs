@@ -70,6 +70,9 @@ pub struct InterceptedRequest {
     pub url: String,
     pub method: String,
     pub headers: HashMap<String, String>,
+    pub has_post_data: bool,
+    /// Original upload bytes, omitted above the network-event capture limit.
+    pub post_data: Option<Vec<u8>>,
     pub resource_type: String,
     pub resolver: tokio::sync::oneshot::Sender<InterceptResolution>,
 }
@@ -156,11 +159,29 @@ pub struct JsNetworkEvent {
     pub url: String,
     pub method: String,
     pub resource_type: String,
+    /// Headers the page asked to send, after any Fetch.continueRequest
+    /// override, reported on Network.requestWillBeSent (#1246).
+    pub request_headers: HashMap<String, String>,
+    pub has_post_data: bool,
+    /// The request body when it fits in `MAX_POST_DATA_BYTES`.
+    pub post_data: Option<Vec<u8>>,
     pub status: u16,
     pub response_headers: HashMap<String, String>,
     pub body_size: usize,
     pub timestamp: f64,
     pub error_text: Option<String>,
+}
+
+/// Larger request bodies set hasPostData without postData, which the protocol
+/// allows, so an upload is not copied into every queued network event.
+const MAX_POST_DATA_BYTES: usize = 64 * 1024;
+
+impl JsNetworkEvent {
+    fn record_request(&mut self, headers: HashMap<String, String>, body: &[u8], has_body: bool) {
+        self.request_headers = headers;
+        self.has_post_data = has_body;
+        self.post_data = (has_body && body.len() <= MAX_POST_DATA_BYTES).then(|| body.to_vec());
+    }
 }
 
 #[cfg(feature = "render")]
@@ -1175,6 +1196,7 @@ mod retained_body_tests {
 
     fn event(id: &str, size: usize) -> JsNetworkEvent {
         JsNetworkEvent {
+            request_headers: Default::default(), has_post_data: false, post_data: None,
             request_id: id.into(), intercepted: false, url: "https://example.test/body".into(),
             method: "GET".into(), resource_type: "Fetch".into(), status: 200,
             response_headers: HashMap::new(), body_size: size, timestamp: 0.0, error_text: None,
@@ -2301,10 +2323,11 @@ impl RenderResourceFetcher {
             let request_id = format!("render-{}", NEXT_RENDER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             let kind = if request.resource_type == ResourceType::Font { "Font" } else { "Image" };
             let (resolver, resolution) = tokio::sync::oneshot::channel();
-            if interception.tx.send(InterceptedRequest { request_id: request_id.clone(), page_id: interception.page_id.clone(),
+            if interception.tx.send(InterceptedRequest { has_post_data: false, post_data: None, request_id: request_id.clone(), page_id: interception.page_id.clone(),
                 url: url.to_string(), method: method.clone(), headers: request_headers,
                 resource_type: kind.into(), resolver }).is_ok() {
                 event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
+                    request_headers: Default::default(), has_post_data: false, post_data: None,
                     resource_type: kind.into(), status: 0, response_headers: HashMap::new(), body_size: 0,
                     timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
                     error_text: Some("net::ERR_FAILED".into()) });
@@ -4784,6 +4807,34 @@ fn intercept_fulfill_response(
     })
 }
 
+/// Headers Chrome adds on its own to script requests. Only fills what the
+/// caller has not already provided. The Referer follows the default
+/// `strict-origin-when-cross-origin` policy for cross-origin targets; a
+/// same-origin one would need the full document URL and is left out.
+fn add_script_default_headers(
+    headers: &mut HashMap<String, String>,
+    page_origin: &str,
+    target: &str,
+    provided: &HashMap<String, String>,
+) {
+    let mut add = |headers: &mut HashMap<String, String>, name: &str, value: String| {
+        let exists = headers
+            .keys()
+            .chain(provided.keys())
+            .any(|key| key.eq_ignore_ascii_case(name));
+        if !exists {
+            headers.insert(name.to_string(), value);
+        }
+    };
+    add(headers, "accept", "*/*".to_string());
+    add(headers, "accept-language", "en-US,en;q=0.9".to_string());
+    let cross_origin = request_origin(target).is_some_and(|origin| origin != page_origin);
+    let downgrade = page_origin.starts_with("https://") && !target.starts_with("https://");
+    if cross_origin && !downgrade && page_origin.starts_with("http") {
+        add(headers, "referer", format!("{}/", page_origin));
+    }
+}
+
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -4799,15 +4850,15 @@ async fn op_fetch_url(
 ) -> Result<String, deno_error::JsErrorBox> {
     // Keep the existing op arity rather than exceeding deno_core's
     // async-op code-generation limit with another positional argument.
-    let (destination, cancel_rid) = match options {
-        FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+    let (destination, cancel_rid, has_body) = match options {
+        FetchOptions::Destination(destination) => (destination, None, false),
+        FetchOptions::Request { cancel_rid, destination, has_body } => (destination, cancel_rid, has_body),
     };
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
     let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
-        destination, cancel.clone());
+        destination, cancel.clone(), has_body);
     match cancel {
         Some(cancel) => future.or_cancel(cancel).await
             .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
@@ -4819,13 +4870,18 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
-    Cancelable { cancel_rid: u32, destination: String },
+    Request {
+        cancel_rid: Option<u32>,
+        destination: String,
+        #[serde(default)]
+        has_body: bool,
+    },
 }
 
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
-    destination: String, cancel: Option<Rc<CancelHandle>>,
+    destination: String, cancel: Option<Rc<CancelHandle>>, has_body: bool,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
@@ -4837,6 +4893,7 @@ async fn fetch_url_inner(
     let internal_load = matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
     let body = body.to_vec();
+    let has_body = has_body || !body.is_empty();
     tracing::debug!(
         "op_fetch_url called: {} {} (intercept check pending)",
         method,
@@ -4931,6 +4988,7 @@ async fn fetch_url_inner(
             request_id: request_id.clone(), intercepted: false,
             url: url.clone(), method: method.clone(), status: 0,
             resource_type: resource_type_name.to_string(),
+            request_headers: HashMap::new(), has_post_data: false, post_data: None,
             response_headers: HashMap::new(), body_size: 0, timestamp: 0.0, error_text: None,
         }),
         cancel: cancel.clone(),
@@ -4944,10 +5002,11 @@ async fn fetch_url_inner(
     let mut override_headers: Option<HashMap<String, String>> = None;
     let mut override_body: Option<Vec<u8>> = None;
 
-    let mut was_intercepted = false;
     if let Some(tx) = intercept_tx {
         let custom_headers: HashMap<String, String> =
             serde_json::from_str(&headers_json).unwrap_or_default();
+        let event = network_guard.event.as_mut().unwrap();
+        event.record_request(custom_headers.clone(), &body, has_body);
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let intercepted = InterceptedRequest {
             request_id: request_id.clone(),
@@ -4955,11 +5014,12 @@ async fn fetch_url_inner(
             url: url.clone(),
             method: method.clone(),
             headers: custom_headers.clone(),
+            has_post_data: event.has_post_data,
+            post_data: event.post_data.clone(),
             resource_type: resource_type_name.to_string(),
             resolver: resolve_tx,
         };
         if tx.send(intercepted).is_ok() {
-            was_intercepted = true;
             network_guard.event.as_mut().unwrap().intercepted = true;
             match resolve_rx.await {
                 Ok(InterceptResolution::Fulfill {
@@ -4968,20 +5028,17 @@ async fn fetch_url_inner(
                     body: b,
                     body_base64: bb,
                 }) => {
-                    network_guard.event = None;
+                    let mut event = network_guard.event.take().unwrap();
                     // Keep fulfilled responses visible to CDP just like transport
                     // responses, including exact binary bodies and bounded retention.
                     let encoded = !bb.is_empty();
                     let body_size = if encoded { bb.trim_end_matches('=').len() * 3 / 4 } else { b.len() };
-                    record_js_network_completion(&state, JsNetworkEvent {
-                        request_id: request_id.clone(), intercepted: true,
-                        error_text: None,
-                        url: url.clone(), method: method.clone(), status,
-                        resource_type: resource_type_name.to_string(),
-                        response_headers: h.clone(), body_size,
-                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default().as_secs_f64(),
-                    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
+                    event.status = status;
+                    event.response_headers = h.clone();
+                    event.body_size = body_size;
+                    event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default().as_secs_f64();
+                    record_js_network_completion(&state, event, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
                         body: if encoded { bb.clone() } else { b.clone() }, base64_encoded: encoded,
                     }));
                     let mut response = intercept_fulfill_response(
@@ -5071,6 +5128,7 @@ async fn fetch_url_inner(
         url
     };
     let method = override_method.unwrap_or(method);
+    let has_body = has_body || override_body.is_some();
     let body = override_body.unwrap_or(body);
 
     let client = match &http_client {
@@ -5100,6 +5158,9 @@ async fn fetch_url_inner(
 
     let custom_headers: std::collections::HashMap<String, String> =
         override_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_default());
+    if let Some(event) = network_guard.event.as_mut() {
+        event.record_request(custom_headers.clone(), &body, has_body);
+    }
 
     // Passive request observation (non-blocking). Fires for every request that
     // reaches the network (Fulfill/Fail from the interception channel short-
@@ -5129,51 +5190,103 @@ async fn fetch_url_inner(
         && (!is_cors_safelisted_method(&req_method) || !unsafe_header_names.is_empty());
 
     if needs_preflight {
+        // #977: in stealth mode the preflight must leave through the same
+        // transport (TLS/HTTP2 fingerprint) as the request it guards.
         #[cfg(feature = "stealth")]
-        let user_agent = {
-            let stealth = {
-                let st = state.borrow();
-                let gs = st.borrow::<SharedState>().borrow();
-                gs.stealth_client.clone()
-            };
-            match stealth {
-                Some(stealth) => stealth.user_agent().await,
-                None => user_agent.clone(),
-            }
+        let stealth = {
+            let st = state.borrow();
+            let gs = st.borrow::<SharedState>().borrow();
+            gs.stealth_client.clone()
         };
-        let mut preflight_request = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .timeout(fetch_timeout())
-            .header("Origin", &page_origin)
-            .header("User-Agent", &user_agent)
-            .header("Access-Control-Request-Method", method.as_str());
+
+        let mut request_headers: HashMap<String, String> = HashMap::new();
+        request_headers.insert("origin".to_string(), page_origin.clone());
+        request_headers.insert("access-control-request-method".to_string(), method.clone());
         if !unsafe_header_names.is_empty() {
-            preflight_request = preflight_request.header(
-                "Access-Control-Request-Headers",
+            request_headers.insert(
+                "access-control-request-headers".to_string(),
                 unsafe_header_names.join(","),
             );
         }
-        let preflight = preflight_request.send().await.map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
-            })?;
+        add_script_default_headers(&mut request_headers, &page_origin, &url, &HashMap::new());
+        request_headers.insert("sec-fetch-mode".to_string(), "cors".to_string());
+        request_headers.insert(
+            "sec-fetch-site".to_string(),
+            obscura_net::script_fetch_site(&page_origin, &url).to_string(),
+        );
+        request_headers.insert("sec-fetch-dest".to_string(), "empty".to_string());
+
+        #[cfg(feature = "stealth")]
+        let stealth_response = match stealth {
+            Some(stealth) => {
+                let target = url::Url::parse(&url).map_err(|e| {
+                    deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                })?;
+                let response = stealth
+                    .send_single_headers_with_context(
+                        "OPTIONS",
+                        &target,
+                        &request_headers,
+                        &[],
+                        None,
+                        false,
+                        64 * 1024,
+                    )
+                    .await
+                    .map_err(|e| {
+                        deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                    })?;
+                let mut headers = reqwest::header::HeaderMap::new();
+                for (name, value) in &response.headers {
+                    if let (Ok(name), Ok(value)) = (
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                        reqwest::header::HeaderValue::from_str(value),
+                    ) {
+                        headers.append(name, value);
+                    }
+                }
+                Some((response.status, headers))
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "stealth"))]
+        let stealth_response: Option<(u16, reqwest::header::HeaderMap)> = None;
+
+        let (status, preflight_headers) = match stealth_response {
+            Some(response) => response,
+            None => {
+                let mut preflight_request = client
+                    .request(reqwest::Method::OPTIONS, &url)
+                    .timeout(fetch_timeout())
+                    .header("User-Agent", &user_agent);
+                for (name, value) in &request_headers {
+                    preflight_request = preflight_request.header(name.as_str(), value.as_str());
+                }
+                let response = preflight_request.send().await.map_err(|e| {
+                    deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                })?;
+                (response.status().as_u16(), response.headers().clone())
+            }
+        };
 
         // Fetch spec: the preflight response's status must be an ok status
         // before its CORS headers are consulted (#973).
-        if !preflight.status().is_success() {
+        if !(200..300).contains(&status) {
+            let status = reqwest::StatusCode::from_u16(status)
+                .map(|code| code.to_string())
+                .unwrap_or_else(|_| status.to_string());
             return Err(deno_error::JsErrorBox::generic(format!(
                 "CORS preflight returned HTTP {}",
-                preflight.status()
+                status
             )));
         }
 
-        let allowed_origin = preflight
-            .headers()
+        let allowed_origin = preflight_headers
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        let allow_credentials = preflight
-            .headers()
+        let allow_credentials = preflight_headers
             .get("access-control-allow-credentials")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
@@ -5185,14 +5298,14 @@ async fn fetch_url_inner(
         }
 
         let allowed_methods =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-methods")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-methods")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Methods value",
             )
         })?;
         let allowed_headers =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-headers")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-headers")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Headers value",
@@ -5276,6 +5389,17 @@ async fn fetch_url_inner(
         if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
             req = req.header("Origin", &page_origin);
         }
+        if current_url.starts_with("http://") || current_url.starts_with("https://") {
+            req = req.header(
+                "Sec-Fetch-Site",
+                obscura_net::script_fetch_site(&page_origin, &current_url),
+            );
+            req = req.header("Sec-Fetch-Mode", obscura_net::script_fetch_mode(&mode));
+            req = req.header(
+                "Sec-Fetch-Dest",
+                obscura_net::script_fetch_dest(resource_type),
+            );
+        }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
         if credentials_allowed {
@@ -5305,6 +5429,13 @@ async fn fetch_url_inner(
             req = req.header("User-Agent", &user_agent);
         }
 
+        if !internal_load {
+            let mut defaults = HashMap::new();
+            add_script_default_headers(&mut defaults, &page_origin, &current_url, &current_headers);
+            for (k, v) in &defaults {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
         for (k, v) in &current_headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -5425,6 +5556,12 @@ async fn fetch_url_inner(
 
         redirected_from.push(base);
         current_url = next_url.to_string();
+        if let Some(event) = network_guard.event.as_mut() {
+            event.url = current_url.clone();
+            event.method = current_method.as_str().to_string();
+            event.request_headers = current_headers.clone();
+            if downgraded_to_get { event.has_post_data = false; event.post_data = None; }
+        }
     };
 
     let redirected = redirects_followed > 0;
@@ -5504,20 +5641,20 @@ async fn fetch_url_inner(
                 cbs.fire_response(&info, &resp).await;
             }
         }
-        if let Some(state) = body_state.upgrade() {
-            record_js_network_completion(&state, JsNetworkEvent {
-                request_id, intercepted: was_intercepted,
-                error_text: None,
-                url: current_url, method: current_method.as_str().to_string(), status,
-                resource_type: resource_type_name.to_string(),
-                response_headers: resp_headers, body_size: resp_bytes.len(),
-                timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default().as_secs_f64(),
-            }, |event| CachedNetworkResponseBody::raw(
+        // Complete the guard's event so the request headers and body recorded
+        // before sending reach Network.requestWillBeSent (#1246).
+        if let (Some(state), Some(mut event)) = (body_state.upgrade(), network_guard.event.take()) {
+            event.url = current_url;
+            event.method = current_method.as_str().to_string();
+            event.status = status;
+            event.response_headers = resp_headers;
+            event.body_size = resp_bytes.len();
+            event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_secs_f64();
+            record_js_network_completion(&state, event, |event| CachedNetworkResponseBody::raw(
                 &resp_bytes, event.response_headers.get("content-type").map(String::as_str),
             ));
         }
-        network_guard.event = None;
         tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
         Ok(resp_bytes)
     });
@@ -5564,7 +5701,7 @@ async fn stealth_fetch_all(
     allow_private_network: bool,
     internal_load: bool,
     cancel: Option<Rc<CancelHandle>>,
-    network_guard: FetchNetworkGuard,
+    mut network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
@@ -5597,8 +5734,29 @@ async fn stealth_fetch_all(
         if sends_origin_header(&current_method, current_is_cross_origin) {
             req_headers.insert("origin".to_string(), page_origin.clone());
         }
+        if matches!(parsed_current.scheme(), "http" | "https") {
+            req_headers.insert(
+                "sec-fetch-site".to_string(),
+                obscura_net::script_fetch_site(&page_origin, &current_url).to_string(),
+            );
+            req_headers.insert(
+                "sec-fetch-mode".to_string(),
+                obscura_net::script_fetch_mode(&mode).to_string(),
+            );
+            req_headers.insert(
+                "sec-fetch-dest".to_string(),
+                obscura_net::script_fetch_dest(resource_type).to_string(),
+            );
+        }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
+        }
+        if !internal_load {
+            let mut provided = stealth.extra_headers.read().await.clone();
+            provided.extend(req_headers.clone());
+            let mut defaults = HashMap::new();
+            add_script_default_headers(&mut defaults, &page_origin, &current_url, &provided);
+            req_headers.extend(defaults);
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5690,6 +5848,12 @@ async fn stealth_fetch_all(
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
         redirected_from.push(parsed_current);
         current_url = next_url.to_string();
+        if let Some(event) = network_guard.event.as_mut() {
+            event.url = current_url.clone();
+            event.method = current_method.clone();
+            event.request_headers = current_headers.clone();
+            if downgraded_to_get { event.has_post_data = false; event.post_data = None; }
+        }
     };
 
     let status = response.status;
@@ -6177,6 +6341,28 @@ mod tests {
         pbkdf2_derive_with, validate_pbkdf2, CancelPbkdf2OnDrop, push_capped};
     use super::{intercept_fulfill_response, visible_response_headers};
     use base64::{Engine as _, engine::general_purpose::STANDARD as FULFILL_BASE64};
+
+    #[test]
+    fn request_post_data_retention_is_byte_exact_bounded_and_body_aware() {
+        let mut event = super::JsNetworkEvent {
+            request_id: "fetch-1".into(), intercepted: false,
+            url: "https://example.test/".into(), method: "POST".into(),
+            resource_type: "Fetch".into(), request_headers: Default::default(),
+            has_post_data: false, post_data: None, status: 0,
+            response_headers: Default::default(), body_size: 0, timestamp: 0.0, error_text: None,
+        };
+        for bytes in [Vec::new(), vec![0xff, 0, 0x80], vec![0xff; super::MAX_POST_DATA_BYTES]] {
+            event.record_request(Default::default(), &bytes, true);
+            assert!(event.has_post_data);
+            assert_eq!(event.post_data.as_deref(), Some(bytes.as_slice()));
+        }
+        event.record_request(Default::default(), &vec![0xff; super::MAX_POST_DATA_BYTES + 1], true);
+        assert!(event.has_post_data);
+        assert!(event.post_data.is_none(), "oversize uploads must not be copied into events");
+        event.record_request(Default::default(), &[], false);
+        assert!(!event.has_post_data);
+        assert!(event.post_data.is_none());
+    }
 
     // #1008: URL property setters must follow WHATWG — search/hash keep a bare
     // delimiter as an empty component, and port parses the leading digits.

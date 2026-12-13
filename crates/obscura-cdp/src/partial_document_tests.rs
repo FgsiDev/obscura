@@ -38,7 +38,7 @@ async fn old_page(url: &str) -> (CdpContext, String, String, i64, u64, String) {
 }
 
 fn stale_intercepted_document(ctx: &mut CdpContext, page: &str, url: &str) {
-    ctx.get_page_mut(page).unwrap().network_events.push(obscura_browser::NetworkEvent {
+    ctx.get_page_mut(page).unwrap().network_events.push(obscura_browser::NetworkEvent { has_post_data: false, post_data: None,
         request_id: format!("{page}.99999"), intercepted: true, url: url.into(),
         method: "GET".into(), resource_type: "Document".into(), status: 200,
         headers: Default::default(), response_headers: Arc::new(Default::default()),

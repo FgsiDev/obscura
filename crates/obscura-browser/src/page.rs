@@ -183,6 +183,9 @@ pub struct NetworkEvent {
     pub resource_type: String,
     pub status: u16,
     pub headers: std::collections::HashMap<String, String>,
+    pub has_post_data: bool,
+    /// The request body, omitted when it is too large to report.
+    pub post_data: Option<Vec<u8>>,
     pub response_headers: Arc<std::collections::HashMap<String, String>>,
     pub body_size: usize,
     pub timestamp: f64,
@@ -1844,7 +1847,7 @@ impl Page {
             request_headers.insert("Content-Type".into(), content_type.into());
         }
         let (resolver, resolution) = tokio::sync::oneshot::channel();
-        let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
+        let request = InterceptedRequest { has_post_data: false, post_data: None,request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
             resource_type: "Document".into(), resolver};
         if tx.send(request).is_err() { return Ok(None); }
@@ -1912,7 +1915,7 @@ impl Page {
         let headers = self.http_client.extra_headers.read().await.clone();
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let tx = self.intercept_tx.as_ref().ok_or_else(|| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
-        tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.id.clone(),
+        tx.send(InterceptedRequest { has_post_data: false, post_data: None, request_id: request_id.into(), page_id: self.id.clone(),
             url: url.to_string(), method: "GET".into(), headers: headers.clone(),
             resource_type: "Script".into(), resolver })
             .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
@@ -2807,7 +2810,7 @@ impl Page {
                         }
                         Err(error) => ("GET".into(), 0, Default::default(), 0, Some(error.to_string())),
                     };
-                    self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
+                    self.network_events.push(NetworkEvent { has_post_data: false, post_data: None, request_id: id, intercepted: true,
                         url: url.clone(), method, resource_type: "Script".into(), status,
                         headers: Default::default(), response_headers: Arc::new(response_headers),
                         body_size, timestamp, error_text });
@@ -4928,7 +4931,9 @@ impl Page {
                 method: ev.method,
                 resource_type: ev.resource_type,
                 status: ev.status,
-                headers: std::collections::HashMap::new(),
+                headers: ev.request_headers,
+                has_post_data: ev.has_post_data,
+                post_data: ev.post_data,
                 response_headers: Arc::new(ev.response_headers),
                 body_size: ev.body_size,
                 timestamp: ev.timestamp,
@@ -5285,6 +5290,8 @@ impl Page {
             resource_type: resource_type.to_string(),
             status,
             headers: std::collections::HashMap::new(),
+            has_post_data: false,
+            post_data: None,
             response_headers: Arc::new(response_headers.clone()),
             body_size,
             timestamp,
