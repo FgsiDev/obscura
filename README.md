@@ -25,7 +25,8 @@
 > fixes for `Network.requestWillBeSent` (request headers and `postData`),
 > default `Accept-Language` / `Referer` / `Sec-Fetch-*` headers on script
 > `fetch()` and XHR, and CORS preflights sent through the stealth transport.
-> Releases here are built by GitHub Actions for Linux x86_64 (render + stealth).
+> Releases here are built by GitHub Actions for Linux x86_64, Linux aarch64
+> and Termux aarch64 (render + stealth).
 
 Obscura is a headless browser engine written in Rust for web scraping and AI
 agent automation. It runs JavaScript through V8 and exposes a Chrome DevTools
@@ -129,17 +130,64 @@ Want to sponsor? Email [hello@obscura.sh](mailto:hello@obscura.sh).
 ### Download
 
 Grab the latest binary from [Releases](https://github.com/FgsiDev/obscura/releases).
-This fork publishes Linux x86_64 with rendering and stealth:
+This fork publishes builds with rendering and stealth for:
+
+| Platform | Archive |
+|----------|---------|
+| Linux x86_64 (VPS Intel/AMD, glibc 2.35+) | `obscura-x86_64-linux-fgsi.tar.gz` |
+| Linux aarch64 (VPS ARM, glibc 2.35+) | `obscura-aarch64-linux-fgsi.tar.gz` |
+| Android / Termux aarch64 (experimental) | `obscura-aarch64-termux-fgsi.tar.gz` |
+
+Every archive has a matching `.sha256` file and contains `obscura` and
+`obscura-worker`. Keep both in the same directory.
+
+**Automatic install** (detects Termux or Linux and the CPU architecture,
+verifies the SHA-256):
 
 ```bash
-# Linux x86_64 (render + stealth)
+curl -fsSL https://raw.githubusercontent.com/FgsiDev/obscura/main/install.sh | bash
+```
+
+Root installs to `/usr/local/bin`, a normal user to `~/.local/bin`, Termux to
+`$PREFIX/bin`. Options: `VERSION=<tag>` to pin a release, `INSTALL_DIR=<dir>` to
+choose the folder, `DRY_RUN=1` to only print what would be installed.
+
+Manual download:
+
+```bash
+# Linux x86_64
 curl -LO https://github.com/FgsiDev/obscura/releases/latest/download/obscura-x86_64-linux-fgsi.tar.gz
 tar xzf obscura-x86_64-linux-fgsi.tar.gz
 ./obscura fetch https://example.com --eval "document.title"
+
+# Linux aarch64
+curl -LO https://github.com/FgsiDev/obscura/releases/latest/download/obscura-aarch64-linux-fgsi.tar.gz
+tar xzf obscura-aarch64-linux-fgsi.tar.gz
 ```
 
-Other platforms (Linux ARM64, macOS, Windows, NixOS) are not built here. Use the
-upstream builds from
+### Termux (Android, 64-bit ARM)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FgsiDev/obscura/main/install.sh | bash
+```
+
+The same `install.sh` detects Termux and installs `obscura` and `obscura-worker`
+into `$PREFIX/bin` after checking the SHA-256. Do not use the Linux archives in Termux: they are linked against
+glibc, while Termux uses Android's bionic libc.
+
+To build on the phone instead:
+
+```bash
+pkg install -y rust clang cmake make perl git binutils
+git clone https://github.com/FgsiDev/obscura && cd obscura
+cargo build --profile release-dist -p obscura-cli --bins --features render,stealth
+```
+
+32-bit systems (ARMv7, i686) are not supported: V8 and its startup snapshot
+are built per architecture, and this fork only builds 64-bit targets.
+
+Other platforms (macOS, Windows, NixOS) are not built here. Use the upstream
+builds from
 [h4ckf0r0day/obscura Releases](https://github.com/h4ckf0r0day/obscura/releases),
 which do not include the fixes above.
 
