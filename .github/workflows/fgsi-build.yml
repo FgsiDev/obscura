@@ -27,11 +27,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: obscura-linux-${{ matrix.arch }}
-          cache-on-failure: true
-
       - name: Install stealth build dependencies
         run: |
           sudo apt-get update
@@ -57,101 +52,19 @@ jobs:
           name: obscura-${{ matrix.arch }}-linux-fgsi
           path: dist/*
 
-  # Android / Termux (bionic libc), dibangun native di dalam image Termux resmi
-  # pada runner ARM64. EKSPERIMENTAL: kalau gagal, rilis Linux tetap terbit.
+  # Android / Termux (bionic), cross-compile dari runner x86_64 pakai NDK.
+  # Binary PIE bionic, jalan langsung di Termux.
   termux:
     name: termux aarch64
-    runs-on: ubuntu-22.04-arm
+    runs-on: ubuntu-22.04
     timeout-minutes: 150
     continue-on-error: true
     steps:
       - uses: actions/checkout@v6
 
-      - name: Cache cargo + target (termux)
-        uses: actions/cache@v4
-        with:
-          path: termux-cache
-          key: termux-aarch64-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            termux-aarch64-${{ hashFiles('Cargo.lock') }}-
-            termux-aarch64-
-
-      - name: Write build script
-        run: |
-          mkdir -p out termux-cache && chmod 777 out termux-cache
-          cat > "$RUNNER_TEMP/termux-build.sh" <<'EOF2'
-          set -eux
-          pkg update -y
-          pkg install -y rust clang cmake make perl git binutils llvm
-          # btls-sys (BoringSSL, prefix-symbols) mewajibkan ANDROID_NDK_HOME untuk target Android.
-          # Di Termux compiler sudah native, jadi NDK tiruan: llvm-nm/llvm-objcopy milik Termux
-          # + toolchain cmake kosong (cmake tetap pakai clang Termux).
-          NDK="$HOME/fake-ndk"
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
-          mkdir -p "$TC/bin" "$TC/sysroot" "$NDK/build/cmake"
-          for t in nm objcopy ar ranlib strip; do
-            src="$(command -v "llvm-$t" || command -v "$t")"
-            ln -sf "$src" "$TC/bin/llvm-$t"
-          done
-          ln -sfn "$PREFIX" "$TC/sysroot/usr"
-          : > "$NDK/build/cmake/android.toolchain.cmake"
-          export ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK"
-          mkdir -p /cache/cargo /cache/target
-          export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
-          cp -r /src "$HOME/obscura"
-          cd "$HOME/obscura"
-          cargo build --profile release-dist -p obscura-cli --bins --features render,stealth
-          /cache/target/release-dist/obscura --version
-          cp /cache/target/release-dist/obscura /cache/target/release-dist/obscura-worker /out/
-          EOF2
-
-      - name: Build inside Termux (aarch64, bionic)
-        run: |
-          docker run --rm \
-            -v "$PWD":/src:ro \
-            -v "$PWD/out":/out \
-            -v "$PWD/termux-cache":/cache \
-            -v "$RUNNER_TEMP/termux-build.sh":/build.sh:ro \
-            termux/termux-docker:aarch64 bash /build.sh
-
-      - name: Package
-        run: |
-          NAME=obscura-aarch64-termux-fgsi
-          mkdir -p dist
-          tar czf "dist/$NAME.tar.gz" -C out obscura obscura-worker
-          (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: obscura-aarch64-termux-fgsi
-          path: dist/*
-
-  android:
-    name: android-${{ matrix.name }} (cross, NDK)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    # Eksperimen: cross-compile + snapshot V8 host-arch -> binary bisa crash di HP.
-    # Tidak memblokir release.
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: arm64,  triple: aarch64-linux-android,    abi: arm64-v8a,   elf: "ARM aarch64" }
-          - { name: x86_64, triple: x86_64-linux-android,     abi: x86_64,      elf: "x86-64" }
-          - { name: arm,    triple: armv7-linux-androideabi,  abi: armeabi-v7a, elf: "ARM, EABI5" }
-          - { name: x86,    triple: i686-linux-android,       abi: x86,         elf: "Intel 80386" }
-    steps:
-      - uses: actions/checkout@v6
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.triple }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: obscura-android-${{ matrix.name }}
-          cache-on-failure: true
+          targets: aarch64-linux-android
 
       - uses: nttld/setup-ndk@v1
         id: ndk
@@ -162,44 +75,44 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev llvm-dev perl
+          sudo apt-get install -y cmake clang libclang-dev llvm-dev
 
-      - name: Build (${{ matrix.name }}, API 24)
+      - name: Build render + stealth (Android aarch64, API 24)
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
-          TRIPLE: ${{ matrix.triple }}
-          ELF: ${{ matrix.elf }}
+          CC_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          CXX_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++
+          AR_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+        run: cargo build --profile release-dist -p obscura-cli --bins --features render,stealth --target aarch64-linux-android
+
+      - name: Check binary
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          set -euxo pipefail
-          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-          CLANG_TRIPLE="$TRIPLE"; [ "$TRIPLE" = armv7-linux-androideabi ] && CLANG_TRIPLE=armv7a-linux-androideabi
-          UP="$(echo "$TRIPLE" | tr '-' '_')"
-          export "CC_$UP=$TC/bin/${CLANG_TRIPLE}24-clang"
-          export "CXX_$UP=$TC/bin/${CLANG_TRIPLE}24-clang++"
-          export "AR_$UP=$TC/bin/llvm-ar"
-          export "CARGO_TARGET_$(echo "$UP" | tr a-z A-Z)_LINKER=$TC/bin/${CLANG_TRIPLE}24-clang"
-          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$TC/sysroot --target=${CLANG_TRIPLE}24"
-          cargo build --profile release-dist -p obscura-cli --bins --features render,stealth --target "$TRIPLE"
-          OUT="target/$TRIPLE/release-dist"
-          file "$OUT/obscura"
-          file "$OUT/obscura" | grep -q "$ELF"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          file target/aarch64-linux-android/release-dist/obscura
+          file target/aarch64-linux-android/release-dist/obscura | grep -q "ARM aarch64"
+          "$BIN/llvm-readelf" -d target/aarch64-linux-android/release-dist/obscura | grep NEEDED
+          if "$BIN/llvm-readelf" -d target/aarch64-linux-android/release-dist/obscura | grep -q 'libc++_shared'; then
+            echo "libc++_shared must not be a dependency" >&2
+            exit 1
+          fi
 
       - name: Package
         run: |
-          NAME=obscura-${{ matrix.name }}-android-cross-fgsi
-          OUT="target/${{ matrix.triple }}/release-dist"
+          NAME=obscura-aarch64-termux-fgsi
           mkdir -p dist
-          tar czf "dist/$NAME.tar.gz" -C "$OUT" obscura obscura-worker
+          tar czf "dist/$NAME.tar.gz" -C target/aarch64-linux-android/release-dist obscura obscura-worker
           (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
-          name: obscura-${{ matrix.name }}-android-cross-fgsi
+          name: obscura-aarch64-termux-fgsi
           path: dist/*
 
   release:
-    needs: [linux, termux, android]
+    needs: [linux, termux]
     if: ${{ always() && needs.linux.result == 'success' && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-22.04
     steps:
