@@ -56,7 +56,7 @@ jobs:
   # Binary PIE bionic, jalan langsung di Termux.
   termux:
     name: termux aarch64
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     continue-on-error: true
     steps:
@@ -75,9 +75,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev llvm-dev libglib2.0-dev python3 curl
+          sudo apt-get install -y cmake clang libclang-19-dev llvm-dev libglib2.0-dev python3 curl
 
-- name: Patch v8 android gn config
+      - name: Patch v8 android gn config
         run: |
           cargo fetch
           for f in ~/.cargo/registry/src/*/v8-*/build/config/android/config.gni; do
@@ -95,6 +95,8 @@ jobs:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
           # rusty_v8 nggak punya prebuilt Android, V8 wajib dari source
           V8_FROM_SOURCE: "1"
+          LIBCLANG_PATH: /usr/lib/llvm-19/lib
+          CARGO_BUILD_JOBS: "2"
         run: cargo build --profile release-dist -p obscura-cli --bins --features render,stealth --target aarch64-linux-android
 
       - name: Check binary
