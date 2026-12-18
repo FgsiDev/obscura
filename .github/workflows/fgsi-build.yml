@@ -77,6 +77,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake clang libclang-dev llvm-dev libglib2.0-dev python3 curl
 
+- name: Patch v8 android gn config
+        run: |
+          cargo fetch
+          for f in ~/.cargo/registry/src/*/v8-*/build/config/android/config.gni; do
+            chmod u+w "$f"
+            sed -i 's|android_ndk_root = "//third_party/android_toolchain/ndk"|android_ndk_root = "//third_party/android_ndk"\n  android_ndk_version = "r26c"|' "$f"
+            grep -n "android_ndk" "$f" | head -5
+          done
+
       - name: Build render + stealth (Android aarch64, API 24)
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
