@@ -67,19 +67,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download NDK (aarch64, jalan native di Termux)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          URL=$(gh api repos/lzhiyong/termux-ndk/releases --paginate \
-            --jq '[.[].assets[] | select(.name | test("aarch64.*\\.zip$"))] | sort_by(.name) | last | .browser_download_url')
-          echo "NDK: $URL"
-          test -n "$URL"
-          mkdir -p ndk
-          curl -fL --retry 3 -o ndk.zip "$URL"
-          unzip -q ndk.zip -d ndk
-          ls ndk
-
       - name: Cache cargo + target (termux)
         uses: actions/cache@v4
         with:
@@ -95,11 +82,19 @@ jobs:
           cat > "$RUNNER_TEMP/termux-build.sh" <<'EOF2'
           set -eux
           pkg update -y
-          pkg install -y rust clang cmake make perl git binutils
-          # NDK asli (build aarch64 native untuk Termux) di-mount dari host di /ndk
-          NDK="$(ls -d /ndk/android-ndk-*/ | head -n1)"; NDK="${NDK%/}"
-          test -f "$NDK/build/cmake/android.toolchain.cmake"
-          ls "$NDK/toolchains/llvm/prebuilt/"
+          pkg install -y rust clang cmake make perl git binutils llvm
+          # btls-sys (BoringSSL, prefix-symbols) mewajibkan ANDROID_NDK_HOME untuk target Android.
+          # Di Termux compiler sudah native, jadi NDK tiruan: llvm-nm/llvm-objcopy milik Termux
+          # + toolchain cmake kosong (cmake tetap pakai clang Termux).
+          NDK="$HOME/fake-ndk"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p "$TC/bin" "$TC/sysroot" "$NDK/build/cmake"
+          for t in nm objcopy ar ranlib strip; do
+            src="$(command -v "llvm-$t" || command -v "$t")"
+            ln -sf "$src" "$TC/bin/llvm-$t"
+          done
+          ln -sfn "$PREFIX" "$TC/sysroot/usr"
+          : > "$NDK/build/cmake/android.toolchain.cmake"
           export ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK"
           mkdir -p /cache/cargo /cache/target
           export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
@@ -115,7 +110,6 @@ jobs:
           docker run --rm \
             -v "$PWD":/src:ro \
             -v "$PWD/out":/out \
-            -v "$PWD/ndk":/ndk:ro \
             -v "$PWD/termux-cache":/cache \
             -v "$RUNNER_TEMP/termux-build.sh":/build.sh:ro \
             termux/termux-docker:aarch64 bash /build.sh
