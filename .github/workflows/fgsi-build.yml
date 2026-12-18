@@ -75,7 +75,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev llvm-dev
+          sudo apt-get install -y cmake clang libclang-dev llvm-dev libglib2.0-dev python3 curl
 
       - name: Build render + stealth (Android aarch64, API 24)
         env:
@@ -84,6 +84,8 @@ jobs:
           CXX_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++
           AR_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          # rusty_v8 nggak punya prebuilt Android, V8 wajib dari source
+          V8_FROM_SOURCE: "1"
         run: cargo build --profile release-dist -p obscura-cli --bins --features render,stealth --target aarch64-linux-android
 
       - name: Check binary
