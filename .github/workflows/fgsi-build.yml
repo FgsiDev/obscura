@@ -40,9 +40,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.cargo/bin
+            ~/.cache
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock', '.github/workflows/fgsi-build.yml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
             ${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - uses: dtolnay/rust-toolchain@stable
@@ -88,9 +91,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.cargo/bin
+            ~/.cache
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-termux-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-termux-cargo-${{ hashFiles('**/Cargo.lock', '.github/workflows/fgsi-build.yml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-termux-cargo-${{ hashFiles('**/Cargo.lock') }}
             ${{ runner.os }}-${{ runner.arch }}-termux-cargo-
 
       - uses: dtolnay/rust-toolchain@stable
