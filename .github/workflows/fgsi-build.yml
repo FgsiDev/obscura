@@ -99,6 +99,11 @@ jobs:
             mkdir -p "$icu"
             curl -sL "https://chromium.googlesource.com/chromium/deps/icu/+/refs/heads/main/common/icudtl.dat?format=TEXT" | base64 -d > "$icu/icudtl.dat"
             ls -lh "$icu/icudtl.dat"
+            v8root="$(dirname "$f")/../../.."
+            chmod u+w "$v8root/v8/tools/BUILD.gn"
+            sed -i '/test_runner_py/d' "$v8root/v8/tools/BUILD.gn"
+            mkdir -p "$v8root/build/android/pylib/results/presentation"
+            touch "$v8root/build/android/pylib/results/presentation/test_results_presentation.pydeps"
           done
 
       - name: Build render + stealth (Android aarch64, API 24)
