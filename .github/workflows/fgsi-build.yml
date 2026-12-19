@@ -84,6 +84,10 @@ jobs:
             chmod u+w "$f"
             sed -i 's|android_ndk_root = "//third_party/android_toolchain/ndk"|android_ndk_root = "//third_party/android_ndk"\n  android_ndk_version = "r26c"|' "$f"
             grep -n "android_ndk" "$f" | head -5
+            icu="$(dirname "$f")/../../../third_party/icu/common"
+            mkdir -p "$icu"
+            curl -sL "https://chromium.googlesource.com/chromium/deps/icu/+/refs/heads/main/common/icudtl.dat?format=TEXT" | base64 -d > "$icu/icudtl.dat"
+            ls -lh "$icu/icudtl.dat"
           done
 
       - name: Build render + stealth (Android aarch64, API 24)
