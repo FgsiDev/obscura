@@ -97,7 +97,7 @@ jobs:
             grep -n "android_ndk" "$f" | head -5
             icu="$(dirname "$f")/../../../third_party/icu/common"
             mkdir -p "$icu"
-            curl -sL "https://chromium.googlesource.com/chromium/deps/icu/+/refs/heads/main/common/icudtl.dat?format=TEXT" | base64 -d > "$icu/icudtl.dat"
+            curl -sL -o /tmp/icu-data.zip "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-data-bin-l.zip" && python3 -c "import zipfile,sys; z=zipfile.ZipFile('/tmp/icu-data.zip'); n=[x for x in z.namelist() if x.endswith('icudt77l.dat')][0]; open(sys.argv[1],'wb').write(z.read(n))" "$icu/icudtl.dat"
             ls -lh "$icu/icudtl.dat"
             v8root="$(dirname "$f")/../../.."
             chmod u+w "$v8root/v8/tools/BUILD.gn"
