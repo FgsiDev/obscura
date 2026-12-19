@@ -117,7 +117,7 @@ jobs:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
           # rusty_v8 nggak punya prebuilt Android, V8 wajib dari source
           V8_FROM_SOURCE: "1"
-          GN_ARGS: v8_enable_i18n_support=false v8_enable_temporal_support=false use_sysroot=false
+          GN_ARGS: v8_enable_temporal_support=false use_sysroot=false
           LIBCLANG_PATH: /usr/lib/llvm-19/lib
           CARGO_BUILD_JOBS: "2"
         run: cargo build --profile release-dist -p obscura-cli --bins --features render,stealth --target aarch64-linux-android
