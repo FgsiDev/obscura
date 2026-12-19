@@ -98,7 +98,7 @@ jobs:
             icu="$(dirname "$f")/../../../third_party/icu/common"
             mkdir -p "$icu"
             curl -sL -o /tmp/icu-data.zip "https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-data-bin-l.zip" && python3 -c "import zipfile,sys; z=zipfile.ZipFile('/tmp/icu-data.zip'); n=[x for x in z.namelist() if x.endswith('icudt77l.dat')][0]; open(sys.argv[1],'wb').write(z.read(n))" "$icu/icudtl.dat"
-            ls -lh "$icu/icudtl.dat"
+            ls -lh "$icu/icudtl.dat" && mkdir -p "$(dirname "$icu")/android" && cp "$icu/icudtl.dat" "$(dirname "$icu")/android/icudtl.dat"
             v8root="$(dirname "$f")/../../.."
             chmod u+w "$v8root/v8/tools/BUILD.gn"
             sed -i '/test_runner_py/d' "$v8root/v8/tools/BUILD.gn"
@@ -119,7 +119,7 @@ jobs:
           V8_FROM_SOURCE: "1"
           GN_ARGS: v8_enable_temporal_support=false use_sysroot=false
           LIBCLANG_PATH: /usr/lib/llvm-19/lib
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "4"
         run: cargo build --profile release-dist -p obscura-cli --bins --features render,stealth --target aarch64-linux-android
 
       - name: Check binary
